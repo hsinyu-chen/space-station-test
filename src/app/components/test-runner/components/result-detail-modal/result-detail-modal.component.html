@@ -1,7 +1,7 @@
 <div class="modal-overlay" (click)="onClose()">
   <div class="modal-content" (click)="$event.stopPropagation()">
     <div class="modal-header">
-      <h3>Test Detail (Score: {{ result().score }}/10)</h3>
+      <h3>Test Detail ({{ result().status === 'completed' ? 'Score: ' + result().score + '/10' : 'Not scored' }})</h3>
       <button class="close-btn" (click)="onClose()">&times;</button>
     </div>
     <div class="modal-body detail-view">
@@ -39,7 +39,7 @@
       </div>
       <div class="detail-section">
         <label>Judge Reasoning</label>
-        <div class="code-box" [class.fail-box]="!result().isPass" [innerHTML]="result().judgeResult | markdown"></div>
+        <div class="code-box" [class.fail-box]="result().status === 'completed' && !result().isPass" [innerHTML]="result().judgeResult | markdown"></div>
       </div>
     </div>
   </div>

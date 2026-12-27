@@ -19,7 +19,8 @@ export class TestResultsTableComponent {
     pending: { label: 'WAITING', class: 'pending', feedback: 'Waiting in queue...' },
     fetching: { label: 'FETCHING', class: 'fetching', feedback: 'Preparing context...' },
     answering: { label: 'ANSWERING', class: 'answering', feedback: 'Generating answer...' },
-    waiting_score: { label: 'WAITING SCORE', class: 'waiting-score', feedback: 'Waiting for judge...' }
+    waiting_score: { label: 'WAITING SCORE', class: 'waiting-score', feedback: 'Waiting for judge...' },
+    unscored: { label: 'NOT SCORED', class: 'unscored', feedback: '' }
   };
 
   copyHaystack = model.required<boolean>();
@@ -45,9 +46,12 @@ export class TestResultsTableComponent {
     return TYPE_LABELS[type];
   }
 
+  isClickable(res: TestResult): boolean {
+    return ['completed', 'answering', 'waiting_score', 'unscored'].includes(res.status);
+  }
+
   onResultClick(res: TestResult) {
-    const clickableStatuses = ['completed', 'answering', 'waiting_score'];
-    if (clickableStatuses.includes(res.status)) {
+    if (this.isClickable(res)) {
       this.selectResult.emit(res);
     }
   }

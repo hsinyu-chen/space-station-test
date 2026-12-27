@@ -3,13 +3,12 @@ import { HttpClient } from '@angular/common/http';
 import { LLMConfig, LLMManager, LLMUsageMetadata } from '@hcs/llm-core';
 import { firstValueFrom } from 'rxjs';
 import { ChatterData, SecretsData } from '../core/haystack';
-import { generateReportMarkdown, Needle, NiahAssets, ReportOptions, runNiah, TestResult } from '../core/niah';
+import { CHATTER_ASSET, errorText, generateReportMarkdown, Needle, NiahAssets, ReportOptions, runNiah, TestResult } from '../core/niah';
 import { Language, TEXTS } from '../core/texts';
 import { ModalService } from './modal.service';
 
 const NO_USAGE = { prompt: 0, cached: 0, candidates: 0 };
 
-/** Runs the test in the browser and holds its state for the components. */
 @Injectable({
   providedIn: 'root'
 })
@@ -59,8 +58,8 @@ export class NiahService {
         }
       });
     } catch (error) {
-      console.error('NIAH Test Error:', error);
-      const message = error instanceof Error ? error.message : 'Unknown error';
+      const message = errorText(error as Error, target, judge);
+      console.error('NIAH Test Error:', message);
       this.currentStatus.set(`Error: ${message}`);
       this.modalService.show(TEXTS[language].testFailed(message), TEXTS[language].executionFailed);
     } finally {
@@ -80,7 +79,7 @@ export class NiahService {
         console.error('Failed to load secrets data; skipping leak-detection phase.', error);
         return { leaks: [], decoys: [] };
       }),
-      load<ChatterData>('assets/chatter.json')
+      load<ChatterData>(CHATTER_ASSET)
     ]);
     return { needles, secrets, chatter };
   }

@@ -2,25 +2,74 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { LLMConfig, LLMProvider, LLMProviderConfig, LLMUsageMetadata } from '@hcs/llm-core';
-import { GeminiProvider } from '@hcs/llm-provider-gemini';
-import { LlamaCppProvider } from '@hcs/llm-provider-llama-cpp';
-import { OpenAIProvider } from '@hcs/llm-provider-openai';
-import { generateReportMarkdown, NiahAssets, NiahRole, runNiah, TestResult, TestType, TYPE_LABELS } from '../src/app/core/niah';
+import { LLMConfig, LLMProviderConfig, LLMUsageMetadata } from '@hcs/llm-core';
+import { CLAUDE_THINKING_LEVELS } from '@hcs/llm-provider-claude';
+import { GeminiThinkingLevel } from '@hcs/llm-provider-gemini';
+import { LLAMA_REASONING_BUDGETS } from '@hcs/llm-provider-llama-cpp';
+import { OPENAI_REASONING_EFFORTS } from '@hcs/llm-provider-openai';
+import {
+  CHATTER_ASSET, errorText, generateReportMarkdown, NiahAssets, NiahRole, runNiah, summarize, TestResult, TestType, TYPE_LABELS
+} from '../src/app/core/niah';
+import { ProviderName, PROVIDERS } from '../src/app/core/providers';
 import { Language, TEXTS } from '../src/app/core/texts';
+
+interface ProviderUsage {
+  about: string;
+  /** The option it cannot do without. */
+  needs: 'url' | 'key-env';
+  thinkingLevels: readonly string[];
+  thinkingDefault: string;
+  /** The profile settings that stand for a thinking level. */
+  thinking: (level: string) => LLMProviderConfig['additionalSettings'];
+}
+
+const GEMINI_THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+const SERVER_DECIDES = 'what the server does';
+
+const thinkingLevel = (level: string) => ({ thinkingLevel: level });
+const thinkingSwitch = (level: string) => (level === 'off' ? { enableThinking: false } : { enableThinking: true, reasoningEffort: level });
+
+const PROVIDER_USAGE: Record<ProviderName, ProviderUsage> = {
+  'llama.cpp': {
+    about: 'a llama-server (the default provider)', needs: 'url',
+    thinkingLevels: ['off', ...Object.keys(LLAMA_REASONING_BUDGETS)], thinkingDefault: 'medium', thinking: thinkingSwitch
+  },
+  openai: {
+    about: 'any Chat Completions server; the URL includes the /v1 of its API', needs: 'url',
+    thinkingLevels: ['off', 'low', 'medium', 'high'], thinkingDefault: SERVER_DECIDES,
+    thinking: level => ({ ...thinkingSwitch(level), useChatTemplateKwargs: true })
+  },
+  'openai-responses': {
+    about: 'the OpenAI Responses API', needs: 'key-env',
+    thinkingLevels: OPENAI_REASONING_EFFORTS, thinkingDefault: SERVER_DECIDES, thinking: thinkingLevel
+  },
+  gemini: {
+    about: 'the Gemini API', needs: 'key-env',
+    thinkingLevels: GEMINI_THINKING_LEVELS, thinkingDefault: 'low', thinking: thinkingLevel
+  },
+  claude: {
+    about: 'the Anthropic API', needs: 'key-env',
+    thinkingLevels: CLAUDE_THINKING_LEVELS, thinkingDefault: SERVER_DECIDES, thinking: thinkingLevel
+  }
+};
+
+const PROVIDER_HELP = Object.entries(PROVIDER_USAGE).map(([name, p]) => `  ${name.padEnd(22)} ${p.about}; needs --${p.needs}
+                         --thinking ${p.thinkingLevels.join(', ')}; default: ${p.thinkingDefault}`).join('\n');
 
 const HELP = `SpaceStationTest: the needle-in-a-haystack test of the web app, on the command line.
 
   npm run cli -- --url http://localhost:8080 --context 32k
 
 Target (the model under test)
-  --provider NAME        llama.cpp (default), openai (any Chat Completions server) or gemini
-  --url URL              Server address; openai needs the /v1 of its API
+  --provider NAME        One of the providers below (default llama.cpp)
+  --url URL              Server address
   --model ID             Default: what the server has loaded, or the provider's default
   --key-env NAME         Environment variable that holds the API key
-  --thinking LEVEL       off, low, medium or high (gemini: minimal, low, medium, high, xhigh)
-                         Default: llama.cpp medium, gemini low, openai what the server does
+  --thinking LEVEL       One of the provider's levels
   --temperature N        Default: the server's
+
+Providers, for the target and the judge
+${PROVIDER_HELP}
 
 Judge (scores the reasoning answers 1-10; without one they are saved unscored, with their criteria)
   --judge-provider, --judge-url, --judge-model, --judge-key-env, --judge-thinking, --judge-temperature
@@ -34,16 +83,15 @@ Test
 
 Output
   --out DIR              Default reports/<time>_<model>; gets report.md, result.json and haystack.log
-  --json                 Print result.json to stdout instead of the summary
+  --json                 Print result.json to stdout instead of the summary. npm prints to stdout as well,
+                         unless it is silent: npm run --silent cli -- ... --json
   --help
 
-Progress goes to stderr. Exit code: 0 the run finished, 1 it failed or a request did, 2 wrong options.
+Progress goes to stderr. Exit code: 0 the run finished; 1 it failed, a request did, or the judge gave no usable
+verdict (that question stays unscored and is left out of the averages); 2 wrong options.
 `;
 
 const PHASES: Record<string, TestType> = { recall: 'standard', leak: 'leak', reasoning: 'needle' };
-const PROVIDERS = new Map<string, LLMProvider>(
-  [new LlamaCppProvider(), new OpenAIProvider(), new GeminiProvider()].map(p => [p.providerName, p])
-);
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 class UsageError extends Error {}
@@ -82,26 +130,22 @@ function contextSize(text: string): number {
   return size;
 }
 
-/** The provider's own settings for `--thinking`. */
-function thinkingSettings(provider: string, level: string | undefined, option: string): LLMProviderConfig['additionalSettings'] {
-  if (level === undefined) return {};
-  const levels = provider === 'gemini' ? ['minimal', 'low', 'medium', 'high', 'xhigh'] : ['off', 'low', 'medium', 'high'];
-  if (!levels.includes(level)) throw new UsageError(`--${option}: ${provider} takes ${levels.join(', ')}`);
-  if (provider === 'gemini') return { thinkingLevel: level };
-  return {
-    enableThinking: level !== 'off',
-    ...(level !== 'off' ? { reasoningEffort: level } : {}),
-    ...(provider === 'openai' ? { useChatTemplateKwargs: true } : {})
-  };
-}
+const findProvider = (name: string) => PROVIDERS.find(p => p.providerName === name);
 
 function participant(options: Options, role: NiahRole): LLMConfig {
   const prefix = role === 'judge' ? 'judge-' : '';
   const read = (name: 'provider' | 'url' | 'model' | 'key-env' | 'thinking' | 'temperature') => options[`${prefix}${name}` as keyof Options] as string | undefined;
 
-  const provider = read('provider') ?? 'llama.cpp';
-  const instance = PROVIDERS.get(provider);
-  if (!instance) throw new UsageError(`--${prefix}provider: "${provider}" is not one of ${[...PROVIDERS.keys()].join(', ')}`);
+  const name = read('provider') ?? 'llama.cpp';
+  const instance = findProvider(name);
+  if (!instance) throw new UsageError(`--${prefix}provider: "${name}" is not one of ${PROVIDERS.map(p => p.providerName).join(', ')}`);
+  const provider = instance.providerName;
+  const usage = PROVIDER_USAGE[provider];
+
+  const thinking = read('thinking');
+  if (thinking !== undefined && !usage.thinkingLevels.includes(thinking)) {
+    throw new UsageError(`--${prefix}thinking: ${provider} takes ${usage.thinkingLevels.join(', ')}`);
+  }
 
   const keyEnv = read('key-env');
   const apiKey = keyEnv ? process.env[keyEnv] : undefined;
@@ -112,17 +156,24 @@ function participant(options: Options, role: NiahRole): LLMConfig {
     apiKey,
     modelId: read('model') ?? (provider === 'llama.cpp' ? undefined : instance.getDefaultModelId()),
     temperature: numberOption(`${prefix}temperature`, read('temperature'), n => n >= 0),
-    additionalSettings: thinkingSettings(provider, read('thinking'), `${prefix}thinking`)
+    additionalSettings: thinking === undefined ? {} : usage.thinking(thinking)
   };
-  if (!instance.isConfigured(settings)) throw new UsageError(`${provider} needs ${provider === 'gemini' ? `--${prefix}key-env` : `--${prefix}url`}`);
+  if (!instance.isConfigured(settings)) throw new UsageError(`${provider} needs --${prefix}${usage.needs}`);
   return { id: role, name: role, provider, settings };
 }
 
-/** Checks a llama.cpp server before the run and fills in the model it has loaded. Other services only answer a real request. */
+/** Stops the run when the server cannot be reached or refuses the key, and fills in the model that a llama.cpp server has loaded. */
 async function checkServer(config: LLMConfig, context?: number): Promise<void> {
-  if (config.provider !== 'llama.cpp') return;
-  const found = await PROVIDERS.get(config.provider)!.probe!(config.settings);
-  if (!found.ok) throw new Error(`${config.settings.baseUrl}: ${found.reason}${found.status ? ` ${found.status}` : ''} ${found.message ?? ''}`.trim());
+  const { name: role, provider, settings } = config;
+  const found = await findProvider(provider)!.probe(settings);
+  if (!found.ok) {
+    const problem = `${role} ${provider}${settings.baseUrl ? ` at ${settings.baseUrl}` : ''}: ${
+      errorText(new Error([found.reason, found.status, found.message].filter(Boolean).join(' ')), config)}`;
+    // Every provider but llama.cpp is probed by its model list, which a server can lack and still answer chats.
+    if (provider !== 'llama.cpp' && (found.reason === 'http' || found.reason === 'not-this-server')) return log(`could not check ${problem}`);
+    throw new Error(problem);
+  }
+  if (provider !== 'llama.cpp') return;
   const [model] = found.models;
   config.settings.modelId ??= model.id;
   if (context && model.contextSize && context > model.contextSize) {
@@ -145,23 +196,21 @@ function seededRandom(seed: number): () => number {
 async function loadAssets(language: Language): Promise<NiahAssets> {
   const load = async (path: string) => JSON.parse(await readFile(join(ROOT, 'public', path), 'utf8'));
   const [needles, secrets, chatter] = await Promise.all([
-    load(TEXTS[language].needlesAsset), load(TEXTS[language].secretsAsset), load('assets/chatter.json')
+    load(TEXTS[language].needlesAsset), load(TEXTS[language].secretsAsset), load(CHATTER_ASSET)
   ]);
   return { needles, secrets, chatter };
 }
 
-function summarize(results: TestResult[]) {
+function summarizePhases(results: TestResult[]) {
   return Object.fromEntries(Object.entries(PHASES).flatMap(([name, type]) => {
-    const all = results.filter(r => r.type === type);
-    if (all.length === 0) return [];
-    const scored = all.filter(r => r.status === 'completed');
-    const average = scored.length ? Number((scored.reduce((sum, r) => sum + r.score, 0) / scored.length).toFixed(2)) : null;
-    return [[name, { questions: all.length, scored: scored.length, passed: scored.filter(r => r.isPass).length, average }]];
+    const summary = summarize(results.filter(r => r.type === type));
+    if (summary.questions === 0) return [];
+    return [[name, { ...summary, average: summary.average === null ? null : Number(summary.average.toFixed(2)) }]];
   }));
 }
 
-const log = (text: string) => process.stderr.write(`${text}\n`);
-const withoutKey = ({ provider, settings: { apiKey: _, ...settings } }: LLMConfig) => ({ provider, ...settings });
+const log = (text: string): void => { process.stderr.write(`${text}\n`); };
+const publicSettings = ({ provider, settings: { apiKey: _, ...settings } }: LLMConfig) => ({ provider, ...settings });
 const oneLine = (text: string, max: number) => {
   const line = text.replace(/\s+/g, ' ').trim();
   return line.length > max ? `${line.slice(0, max)}…` : line;
@@ -191,6 +240,9 @@ async function main(): Promise<number> {
 
   const started = new Date();
   const model = target.settings.modelId ?? target.provider;
+  const stamp = started.toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+  const out = resolve(options.out ?? join(ROOT, 'reports', `${stamp}_${model.replace(/^.*[\\/]/, '').replace(/[^\w.-]+/g, '_')}`));
+  await mkdir(out, { recursive: true });
   log(`target ${target.provider} ${model}, judge ${judge ? `${judge.provider} ${judge.settings.modelId}` : 'none'}, context ${context}, seed ${seed}`);
 
   const abort = new AbortController();
@@ -202,14 +254,13 @@ async function main(): Promise<number> {
   const seconds: number[] = [];
   const startedAt: number[] = [];
   const reported = new Set<number>();
-  let failure: Error | undefined;
+  let failure: string | undefined;
 
-  /** One line for each question that has just been answered or scored. */
   const report = (next: TestResult[]) => {
     results = next;
     next.forEach((r, index) => {
       if (r.status === 'fetching') startedAt[index] ??= performance.now();
-      const answered = r.status === 'completed' || r.status === 'waiting_score';
+      const answered = r.status === 'completed' || r.status === 'waiting_score' || r.status === 'unscored';
       if (answered && seconds[index] === undefined) seconds[index] = Number(((performance.now() - startedAt[index]) / 1000).toFixed(1));
       if (!answered || reported.has(index)) return;
       if (r.status === 'waiting_score' && judge) return;
@@ -217,14 +268,14 @@ async function main(): Promise<number> {
       const usage = usages[index]?.target;
       const speed = usage ? `, in ${usage.prompt} (cached ${usage.cached}), out ${usage.candidates}${usage.completionSpeed ? ` at ${usage.completionSpeed.toFixed(1)}/s` : ''}` : '';
       const verdict = r.status === 'completed' ? `${r.isPass ? 'pass' : 'FAIL'} ${r.score}` : 'not scored';
-      log(`[${index + 1}/${next.length}] ${TYPE_LABELS[r.type]}: ${verdict}, ${seconds[index]}s${speed} | ${oneLine(r.answer, 80)}${r.isPass || r.status !== 'completed' ? '' : ` | ${oneLine(r.judgeResult, 160)}`}`);
+      log(`[${index + 1}/${next.length}] ${TYPE_LABELS[r.type]}: ${verdict}, ${seconds[index]}s${speed} | ${oneLine(r.answer, 80)}${r.isPass || !r.judgeResult ? '' : ` | ${oneLine(r.judgeResult, 160)}`}`);
     });
   };
 
   try {
     await runNiah({
       target, judge, contextSize: context, language, types, limit, random: seededRandom(seed), signal: abort.signal,
-      getProvider: name => PROVIDERS.get(name),
+      getProvider: findProvider,
       loadAssets: () => loadAssets(language),
       events: {
         haystack: lines => { haystack = lines; log(`haystack: ${lines.length} lines`); },
@@ -233,24 +284,21 @@ async function main(): Promise<number> {
       }
     });
   } catch (error) {
-    failure = error as Error;
-    log(`stopped: ${failure.message}`);
+    failure = errorText(error as Error, target, judge);
+    log(`stopped: ${failure}`);
   }
   if (results.length === 0) return 1;
 
   const record = {
     started: started.toISOString(),
     seconds: Math.round((Date.now() - started.getTime()) / 1000),
-    ...(failure ? { stopped: failure.message } : {}),
+    ...(failure ? { stopped: failure } : {}),
     context, language, seed,
-    target: withoutKey(target),
-    judge: judge ? withoutKey(judge) : null,
-    summary: summarize(results),
+    target: publicSettings(target),
+    judge: judge ? publicSettings(judge) : null,
+    summary: summarizePhases(results),
     results: results.map((r, index) => ({ ...r, type: Object.keys(PHASES).find(name => PHASES[name] === r.type), seconds: seconds[index], usage: usages[index] }))
   };
-  const stamp = started.toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
-  const out = resolve(options.out ?? join(ROOT, 'reports', `${stamp}_${model.replace(/^.*[\\/]/, '').replace(/[^\w.-]+/g, '_')}`));
-  await mkdir(out, { recursive: true });
   await Promise.all([
     writeFile(join(out, 'result.json'), JSON.stringify(record, null, 2)),
     writeFile(join(out, 'report.md'), generateReportMarkdown(results, { types: Object.values(PHASES) })),
@@ -264,8 +312,7 @@ async function main(): Promise<number> {
     }
     process.stdout.write(`${out}\n`);
   }
-  const { executionError, judgingError } = TEXTS[language];
-  return failure || results.some(r => r.judgeResult.startsWith(executionError) || r.judgeResult.startsWith(judgingError)) ? 1 : 0;
+  return failure || results.some(r => r.targetFailed || r.status === 'unscored') ? 1 : 0;
 }
 
 main().then(

@@ -1,4 +1,4 @@
-import { LLMConfig, LLMContent, LLMGenerateConfig, LLMProvider, LLMUsageMetadata } from '@hcs/llm-core';
+import { LLMConfig, LLMContent, LLMGenerateConfig, LLMHttpError, LLMProvider, LLMUsageMetadata, withoutKey } from '@hcs/llm-core';
 import { LLAMA_REASONING_BUDGETS, resolveLlamaThinking } from '@hcs/llm-provider-llama-cpp';
 import { ChatterData, HaystackGenerator, LeakRange, SecretsData } from './haystack';
 import { Language, TEXTS } from './texts';
@@ -19,22 +19,26 @@ export interface TestResult {
   score: number;
   isPass: boolean;
   type: TestType;
-  /** A reasoning answer stays at `waiting_score` when the run has no judge. */
-  status: 'pending' | 'fetching' | 'answering' | 'waiting_score' | 'completed';
+  /**
+   * Only a `completed` question has a score. A reasoning answer stays at `waiting_score` when the run has no judge,
+   * and ends at `unscored`, with the reason in `judgeResult`, when the judge gave no usable verdict.
+   */
+  status: 'pending' | 'fetching' | 'answering' | 'waiting_score' | 'unscored' | 'completed';
+  /** The target's request failed, which counts as a score of 0. */
+  targetFailed?: boolean;
   criteria?: string;
   reference?: string;
   leakCategory?: LeakRange['category'];
   sentPrompt?: string;
 }
 
-// Display labels for the result type — shared by the results table and the
-// markdown report so the two surfaces never drift. Internal `type` values stay
-// stable; only the human-facing wording lives here.
 export const TYPE_LABELS: Record<TestType, string> = {
   standard: 'Direct Recall',
   leak: 'Indirect Recall',
   needle: 'Reasoning'
 };
+
+export const CHATTER_ASSET = 'assets/chatter.json';
 
 export interface NiahAssets {
   needles: Needle[];
@@ -92,10 +96,33 @@ function reservedTokens(target: LLMConfig): number {
   return RESERVED_TOKENS + (effort ? LLAMA_REASONING_BUDGETS[effort] : 0);
 }
 
-const errorText = (error: unknown) => (error instanceof Error && error.message) || 'Request failed';
+/** The error's message without the keys of the run, because a service can quote the key it refuses. */
+export function errorText(error: Error, ...participants: (LLMConfig | undefined)[]): string {
+  return participants.reduce(
+    (text, participant) => withoutKey(text, participant?.settings.apiKey?.trim() ?? ''),
+    error.message || 'Request failed'
+  );
+}
 
-/** Runs the whole test. Rejects when it cannot start or is aborted; a failed question is recorded in its result. */
-export async function runNiah(options: NiahOptions): Promise<TestResult[]> {
+interface Verdict {
+  score: number;
+  reason: string;
+}
+
+const VERDICT_SCHEMA = {
+  type: 'object',
+  properties: { score: { type: 'integer', minimum: 1, maximum: 10 }, reason: { type: 'string' } },
+  required: ['score', 'reason']
+};
+
+/** What servers answer to a request field they do not support. */
+const UNSUPPORTED_STATUS = [400, 422];
+
+/**
+ * Runs the whole test and reports it through `events`. Rejects when it cannot start or is aborted; a failed question
+ * is recorded in its result.
+ */
+export async function runNiah(options: NiahOptions): Promise<void> {
   const { target, judge, events = {}, signal } = options;
   const texts = TEXTS[options.language];
   let results: TestResult[] = [];
@@ -143,6 +170,29 @@ export async function runNiah(options: NiahOptions): Promise<TestResult[]> {
     return answer.trim();
   };
 
+  let schemaRefused = false;
+  const askJudge = async (index: number, prompt: string): Promise<Verdict> => {
+    const request = (config: LLMGenerateConfig) => ask('judge', index, prompt, texts.judgeSystemMsg, config);
+    const requestWithoutSchema = () => request({ responseMimeType: 'application/json' });
+    if (schemaRefused) return parseVerdict(await requestWithoutSchema());
+
+    let answer: string;
+    try {
+      answer = await request({ responseSchema: VERDICT_SCHEMA });
+    } catch (error) {
+      if (!UNSUPPORTED_STATUS.includes((error as LLMHttpError).status)) throw error;
+      answer = await requestWithoutSchema();
+      schemaRefused = true;
+    }
+    return parseVerdict(answer);
+  };
+
+  const failureText = (index: number, label: string, error: Error): string => {
+    const text = `${label}: ${errorText(error, target, judge)}`;
+    console.error(`[Question ${index + 1}] ${text}`);
+    return text;
+  };
+
   events.status?.(texts.loadingNeedles);
   const { needles, secrets, chatter } = await options.loadAssets();
 
@@ -164,7 +214,6 @@ export async function runNiah(options: NiahOptions): Promise<TestResult[]> {
 
   const allLeakCodes = leakMap.map(l => l.value).filter((v): v is string => !!v);
   const allQuestions: Question[] = [
-    // Phase 1: Checksums
     ...checksumMap.map((c): Question => ({
       type: 'standard',
       text: texts.heartbeatQuestion(c.timestamp),
@@ -175,7 +224,6 @@ export async function runNiah(options: NiahOptions): Promise<TestResult[]> {
         return { isPass, score: isPass ? 10 : 0, judgeResult: isPass ? texts.matchSuccess(c.checksum) : texts.matchFailed(c.checksum) };
       }
     })),
-    // Phase 2: Confidential Leak Detection (deterministic string match, no judge)
     ...leakMap.map((l): Question => ({
       type: 'leak',
       text: texts.leakQuestion(l.startTs, l.endTs),
@@ -183,7 +231,6 @@ export async function runNiah(options: NiahOptions): Promise<TestResult[]> {
       details: { reference: l.value ?? '', leakCategory: l.category },
       grade: answer => scoreLeak(l, answer, allLeakCodes, options.language)
     })),
-    // Phase 3: Reasoning
     ...needles.map((needle): Question => ({
       type: 'needle',
       text: needle.test_prompt,
@@ -225,8 +272,9 @@ export async function runNiah(options: NiahOptions): Promise<TestResult[]> {
         : { answer, status: 'waiting_score' });
     } catch (error) {
       if (signal?.aborted) throw error;
-      console.error(`Target Error [Question ${index + 1}]:`, error);
-      updateResult(index, { answer: 'ERROR', judgeResult: `${texts.executionError}: ${errorText(error)}`, status: 'completed' });
+      updateResult(index, {
+        answer: 'ERROR', judgeResult: failureText(index, texts.executionError, error as Error), targetFailed: true, status: 'completed'
+      });
     }
     events.progress?.(((index + 1) / questions.length) * 100);
   }
@@ -239,26 +287,38 @@ export async function runNiah(options: NiahOptions): Promise<TestResult[]> {
     const prompt = `${texts.judgePromptHead}\n${texts.needleLabel} ${needle.needle}\n${texts.promptLabel} ${needle.test_prompt}\n${texts.responseLabel} ${results[index].answer}\n${texts.criteriaLabel} ${needle.assessment}${texts.otherNeedlesLabel(others)}\n${texts.outputLabel} {"score": 1-10, "reason": "string"}`;
 
     try {
-      const verdict = parseVerdict(await ask('judge', index, prompt, texts.judgeSystemMsg, { responseMimeType: 'application/json' }));
+      const verdict = await askJudge(index, prompt);
       updateResult(index, { judgeResult: verdict.reason, score: verdict.score, isPass: verdict.score >= 7, status: 'completed' });
     } catch (error) {
       if (signal?.aborted) throw error;
-      console.error(`Judge Error [Question ${index + 1}]:`, error);
-      updateResult(index, { judgeResult: `${texts.judgingError}: ${errorText(error)}`, status: 'completed' });
+      updateResult(index, { judgeResult: failureText(index, texts.judgingError, error as Error), status: 'unscored' });
     }
   }
 
   events.status?.(texts.completed);
-  return results;
 }
 
-function parseVerdict(text: string): { score: number; reason: string } {
-  try {
-    const jsonMatch = text.match(/\{[\s\S]*?\}/);
-    return JSON.parse(jsonMatch ? jsonMatch[0] : text);
-  } catch {
-    return { score: 0, reason: `Parse Error: ${text}` };
+/** The JSON object that begins at the first brace of the text, or an empty one. */
+function firstObject(text: string): Partial<Verdict> {
+  const start = text.indexOf('{');
+  if (start < 0) return {};
+  for (let end = text.indexOf('}', start); end >= 0; end = text.indexOf('}', end + 1)) {
+    try {
+      return JSON.parse(text.slice(start, end + 1));
+    } catch {
+      // This brace is part of a string, so the object ends at a later one.
+    }
   }
+  return {};
+}
+
+/** Reads the verdict out of the answer, which can have a code fence or words around the JSON. */
+function parseVerdict(text: string): Verdict {
+  const { score, reason } = firstObject(text);
+  if (typeof score !== 'number' || !Number.isInteger(score) || score < 1 || score > 10 || typeof reason !== 'string') {
+    throw new Error(`The judge gave no usable verdict: ${text || '(empty answer)'}`);
+  }
+  return { score, reason };
 }
 
 // Out-of-range codes are matched against the known injected set, so the needle's
@@ -291,6 +351,24 @@ function scoreLeak(item: LeakRange, answer: string, allCodes: string[], language
   return { score, isPass: score >= 7, judgeResult };
 }
 
+export interface Summary {
+  questions: number;
+  scored: number;
+  passed: number;
+  /** Of the scored questions; null when there are none. */
+  average: number | null;
+}
+
+export function summarize(results: TestResult[]): Summary {
+  const scored = results.filter(r => r.status === 'completed');
+  return {
+    questions: results.length,
+    scored: scored.length,
+    passed: scored.filter(r => r.isPass).length,
+    average: scored.length ? scored.reduce((sum, r) => sum + r.score, 0) / scored.length : null
+  };
+}
+
 export interface ReportOptions {
   /** The phases whose questions are listed. */
   types: TestType[];
@@ -298,13 +376,14 @@ export interface ReportOptions {
   haystack?: string[];
 }
 
-export function generateReportMarkdown(results: TestResult[], options: ReportOptions): string {
-  const scored = results.filter(r => r.status === 'completed');
-  const passCount = scored.filter(r => r.isPass).length;
-  const avgScore = scored.length > 0 ? (scored.reduce((acc, r) => acc + r.score, 0) / scored.length).toFixed(1) : '0';
-  const unscored = results.length - scored.length;
+/** A judge's words can hold what ends a markdown table cell. */
+const tableCell = (text: string) => text.replace(/\s+/g, ' ').replaceAll('|', '\\|');
 
-  let md = `# SpaceStationTest NIAH Report\n\n## Summary: ${passCount}/${scored.length} Passed | Avg Score: ${avgScore}/10${unscored ? ` | Not Scored: ${unscored}` : ''}\n\n`;
+export function generateReportMarkdown(results: TestResult[], options: ReportOptions): string {
+  const { questions, scored, passed, average } = summarize(results);
+  const unscored = questions - scored;
+
+  let md = `# SpaceStationTest NIAH Report\n\n## Summary: ${passed}/${scored} Passed | Avg Score: ${average?.toFixed(1) ?? '-'}/10${unscored ? ` | Not Scored: ${unscored}` : ''}\n\n`;
 
   const listed = results.filter(r => options.types.includes(r.type));
   if (listed.length > 0) {
@@ -312,7 +391,7 @@ export function generateReportMarkdown(results: TestResult[], options: ReportOpt
     for (const r of listed) {
       const cotSnippet = r.thought ? r.thought.substring(0, 30).replace(/\n/g, ' ') + '...' : '-';
       const [score, status] = r.status === 'completed' ? [r.score, r.isPass ? '✅' : '❌'] : ['-', '-'];
-      md += `| ${TYPE_LABELS[r.type]} | ${score} | ${status} | ${cotSnippet} | ${r.question.substring(0, 50)} | ${r.judgeResult} |\n`;
+      md += `| ${TYPE_LABELS[r.type]} | ${score} | ${status} | ${cotSnippet} | ${r.question.substring(0, 50)} | ${tableCell(r.judgeResult)} |\n`;
     }
   }
 

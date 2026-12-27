@@ -123,6 +123,10 @@
     background: #334155;
     color: #94a3b8;
   }
+
+  &.unscored {
+    background: #b45309;
+  }
 }
 
 @keyframes pulse {

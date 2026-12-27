@@ -27,6 +27,10 @@
             ],
             "styles": [
               "src/styles.scss"
+            ],
+            "allowedCommonJsDependencies": [
+              "p-retry",
+              "standardwebhooks"
             ]
           },
           "configurations": {
