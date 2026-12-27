@@ -27,7 +27,7 @@ A core design goal is **maximizing KV cache reuse**: all test scenarios share th
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22+
 - Access to an LLM provider: llama.cpp (OpenAI-compatible API), OpenAI, or Gemini
 
 ### Installation
