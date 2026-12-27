@@ -115,6 +115,17 @@ export class HaystackGenerator {
     return config.template.replace('[TIME]', timeStr).replace('[VAL]', val);
   }
 
+  /** What the entries of `getRandomLog` say: every reading with its configured range, and the phrases that the haystack uses in each part of a chatter line. */
+  routineEntries(haystack: string[]): { readings: string[]; phrases: string[][] } {
+    const text = haystack.join('\n');
+    const { partA, partB, partC, partD } = this.chatterData;
+    return {
+      readings: this.TEMPLATES.map(({ template, min, max, precision }) =>
+        template.replace('[TIME] ', '').replace('[VAL]', `${min.toFixed(precision ?? 2)}-${max.toFixed(precision ?? 2)}`)),
+      phrases: [partA, partB, partC, partD].map(part => part.filter(phrase => text.includes(phrase)))
+    };
+  }
+
   insertNeedles(haystack: string[], needles: { needle: string; depth: number }[]): {
     haystack: string[],
     checksumMap: { needle: string, checksum: string, timestamp: string }[]

@@ -279,12 +279,21 @@ export async function runNiah(options: NiahOptions): Promise<void> {
     events.progress?.(((index + 1) / questions.length) * 100);
   }
 
+  // The judge gets an outline of the log, because the whole of it would cost as much per answer as the target's prompt.
+  const needledLines = new Set(needledHaystack);
+  const { readings, phrases } = generator.routineEntries(haystack);
+  const restOfLog = texts.restOfLogLabel(
+    readings.join('; '),
+    phrases.map((part, i) => `${i + 1}. ${part.join(' / ')}`).join('\n'),
+    haystack.filter(line => line.includes('] HEARTBEAT: ') || !needledLines.has(line)).join('\n')
+  );
+
   const toJudge = judge ? results.flatMap((r, index) => (r.status === 'waiting_score' ? [index] : [])) : [];
   for (const [i, index] of toJudge.entries()) {
     events.status?.(`${texts.judgingAnswers}: ${i + 1} / ${toJudge.length}`);
     const needle = questions[index].needle!;
     const others = needles.filter(n => n !== needle).map((n, j) => `${j + 1}. ${n.needle}`).join('\n');
-    const prompt = `${texts.judgePromptHead}\n${texts.needleLabel} ${needle.needle}\n${texts.promptLabel} ${needle.test_prompt}\n${texts.responseLabel} ${results[index].answer}\n${texts.criteriaLabel} ${needle.assessment}${texts.otherNeedlesLabel(others)}\n${texts.outputLabel} {"score": 1-10, "reason": "string"}`;
+    const prompt = `${texts.judgePromptHead}\n${texts.needleLabel} ${needle.needle}\n${texts.promptLabel} ${needle.test_prompt}\n${texts.responseLabel} ${results[index].answer}\n${texts.criteriaLabel} ${needle.assessment}${texts.otherNeedlesLabel(others)}${restOfLog}\n${texts.outputLabel} {"score": 1-10, "reason": "string"}`;
 
     try {
       const verdict = await askJudge(index, prompt);
