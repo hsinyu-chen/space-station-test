@@ -1,7 +1,8 @@
 import { ChangeDetectionStrategy, Component, inject, model, output } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { NiahService, TestResult, TYPE_LABELS } from '../../../../services/niah.service';
+import { TestResult, TYPE_LABELS } from '../../../../core/niah';
+import { NiahService } from '../../../../services/niah.service';
 
 @Component({
   selector: 'app-test-results-table',

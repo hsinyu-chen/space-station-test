@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, input, output } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { TestResult } from '../../../../services/niah.service';
+import { TestResult } from '../../../../core/niah';
 import { MarkdownPipe } from '../../../../pipes/markdown.pipe';
 
 @Component({

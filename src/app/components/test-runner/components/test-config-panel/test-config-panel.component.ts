@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, input, model, output } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { LLMConfig } from '@hcs/llm-core';
-import { Language } from '../../../../services/i18n.service';
+import { Language } from '../../../../core/texts';
 
 @Component({
   selector: 'app-test-config-panel',

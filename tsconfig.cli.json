@@ -1,0 +1,10 @@
+/* The Node CLI: run by tsx, type-checked by `npm run cli:check`. */
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "files": ["cli/main.ts"],
+  "references": []
+}

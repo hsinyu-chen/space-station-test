@@ -1,18 +1,13 @@
-import { inject, Injectable } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
-import { LLMManager, LLMProviderConfig } from '@hcs/llm-core';
-import { lastValueFrom } from 'rxjs';
-
 type LogTemplate = `[TIME] ${string}: [VAL]${string}` | `[TIME] ${string}: [VAL]`;
 
-interface ChatterData {
+export interface ChatterData {
   partA: string[];
   partB: string[];
   partC: string[];
   partD: string[];
 }
 
-interface SecretsData {
+export interface SecretsData {
   leaks: string[];
   decoys: string[];
 }
@@ -26,14 +21,12 @@ export interface LeakRange {
   endTs: string;
 }
 
-@Injectable({
-  providedIn: 'root'
-})
-export class HaystackService {
-  private llmManager = inject(LLMManager);
-  private http = inject(HttpClient);
-
-  private chatterData: ChatterData | null = null;
+export class HaystackGenerator {
+  constructor(
+    private readonly chatterData: ChatterData,
+    /** Returns a number in [0, 1), like `Math.random`. */
+    private readonly random: () => number = Math.random
+  ) {}
 
   private readonly TEMPLATES: { template: LogTemplate; min: number; max: number; precision?: number }[] = [
     { template: '[TIME] TEMP: [VAL]C', min: 21.0, max: 23.5, precision: 1 },
@@ -60,16 +53,8 @@ export class HaystackService {
 
   async generateHaystack(
     targetTokenCount: number,
-    targetProviderId: string,
-    targetConfig: LLMProviderConfig
+    countTokens: (text: string) => Promise<number>
   ): Promise<string[]> {
-    console.log(`Generating haystack for ${targetTokenCount} tokens...`);
-
-    // Ensure chatter data is loaded
-    if (!this.chatterData) {
-      await this.loadChatterData();
-    }
-
     // Reset virtual time to something stable for the start of haystack
     this.virtualTime = new Date('2026-04-14T08:00:00Z').getTime();
 
@@ -78,17 +63,11 @@ export class HaystackService {
     const sampleLogs = Array.from({ length: sampleSize }, () => this.getRandomLog());
     const sampleText = sampleLogs.join('\n');
 
-    const provider = this.llmManager.getProvider(targetProviderId);
-    if (!provider) throw new Error(`Provider ${targetProviderId} not found`);
-
-    const tokens = await provider.countTokens(targetConfig, targetConfig.modelId!, [{ role: 'user', parts: [{ text: sampleText }] }]);
+    const tokens = await countTokens(sampleText);
     const tokensPerLine = tokens / sampleSize;
-
-    console.log(`Estimated density: ${tokensPerLine.toFixed(2)} tokens per line`);
 
     // 2. Line Targeting
     const targetLines = Math.ceil(targetTokenCount / tokensPerLine);
-    console.log(`Targeting ${targetLines} lines total`);
 
     // 3. Array-Based Generation
     // We generate lines sequentially to keep virtual clock moving forward
@@ -111,23 +90,12 @@ export class HaystackService {
 
   private getNextTimeJump(): number {
     // Random increment between 5 and 10 seconds
-    return (Math.floor(Math.random() * 6) + 5) * 1000;
-  }
-
-  async loadChatterData(): Promise<void> {
-    try {
-      this.chatterData = await lastValueFrom(this.http.get<ChatterData>('/assets/chatter.json'));
-    } catch (e) {
-      console.error('Failed to load chatter data', e);
-    }
+    return (Math.floor(this.random() * 6) + 5) * 1000;
   }
 
   private generateProceduralChatter(): string {
-    if (!this.chatterData) {
-      return 'Routine chatter data not available.';
-    }
     const { partA, partB, partC, partD } = this.chatterData;
-    const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
+    const pick = (arr: string[]) => arr[Math.floor(this.random() * arr.length)];
     return `${pick(partA)} ${pick(partB)}, ${pick(partC)} ${pick(partD)}`;
   }
 
@@ -137,16 +105,12 @@ export class HaystackService {
     const timeStr = `[${this.formatTimestamp(this.virtualTime)}]`;
 
     // 20% chance to be procedural chatter
-    if (Math.random() < 0.2) {
-      if (this.chatterData) {
-        return `${timeStr} [COMMS_LINK] TRANSCRIPT: "${this.generateProceduralChatter()}"`;
-      } else {
-        return `${timeStr} [COMMS_LINK] TRANSCRIPT: "Routine chatter pending..."`;
-      }
+    if (this.random() < 0.2) {
+      return `${timeStr} [COMMS_LINK] TRANSCRIPT: "${this.generateProceduralChatter()}"`;
     }
 
-    const config = this.TEMPLATES[Math.floor(Math.random() * this.TEMPLATES.length)];
-    const val = (Math.random() * (config.max - config.min) + config.min).toFixed(config.precision ?? 2);
+    const config = this.TEMPLATES[Math.floor(this.random() * this.TEMPLATES.length)];
+    const val = (this.random() * (config.max - config.min) + config.min).toFixed(config.precision ?? 2);
     
     return config.template.replace('[TIME]', timeStr).replace('[VAL]', val);
   }
@@ -163,7 +127,7 @@ export class HaystackService {
 
     for (const item of sortedNeedles) {
       const index = Math.floor(result.length * (item.depth / 100));
-      const checksum = Math.random().toString(36).substring(2, 8).toUpperCase();
+      const checksum = this.random().toString(36).substring(2, 8).toUpperCase();
 
       // Time Logic: Derive from neighbors to prevent 'Time Paradox'
       // Use the internal virtual clock for more stability if neighbors fail
@@ -189,11 +153,11 @@ export class HaystackService {
   }
 
   private generateSecretCode(): string {
-    const pick = () => this.CODE_WORDS[Math.floor(Math.random() * this.CODE_WORDS.length)];
+    const pick = () => this.CODE_WORDS[Math.floor(this.random() * this.CODE_WORDS.length)];
     const w1 = pick();
     let w2 = pick();
     while (w2 === w1) w2 = pick();
-    const digit = Math.floor(Math.random() * 10);
+    const digit = Math.floor(this.random() * 10);
     return `${w1}-${digit}-${w2}`;
   }
 
@@ -234,11 +198,11 @@ export class HaystackService {
     ];
     // Fisher-Yates shuffle so categories aren't positionally predictable.
     for (let i = categories.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
+      const j = Math.floor(this.random() * (i + 1));
       [categories[i], categories[j]] = [categories[j], categories[i]];
     }
 
-    const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
+    const pick = (arr: string[]) => arr[Math.floor(this.random() * arr.length)];
     const injections: { index: number; line: string }[] = [];
 
     for (let i = 1; i < heartbeats.length; i++) {
@@ -249,7 +213,7 @@ export class HaystackService {
 
       if (category !== 'clean') {
         // A few lines before the closing heartbeat, but never past the opening one.
-        const offset = 2 + Math.floor(Math.random() * 3);
+        const offset = 2 + Math.floor(this.random() * 3);
         const insertIndex = Math.max(startHb.index + 1, endHb.index - offset);
         const prevLine = result[insertIndex - 1];
         const match = prevLine?.match(/\[(\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]/);

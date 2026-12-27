@@ -51,6 +51,22 @@ npm start
 4. Click **Start NIAH Test** and monitor real-time progress
 5. Export results via **Copy Markdown Report**
 
+### Command Line
+
+The same test runs in Node, for scripts and coding agents. It shares the haystack, questions and scoring with the web app.
+
+```bash
+npm run cli -- --url http://localhost:8080 --context 32k                     # llama.cpp, no judge
+npm run cli -- --url http://localhost:8080 --judge-url http://other:8080     # with a judge
+npm run cli -- --provider openai --url https://api.example.com/v1 --model some-model --key-env EXAMPLE_API_KEY
+npm run cli -- --help
+```
+
+- `--seed` repeats a haystack, `--phases` and `--limit` shorten a run, `--thinking` sets the reasoning effort.
+- Without a judge, the reasoning answers are saved unscored, next to their criteria.
+- API keys are read from the environment variable named by `--key-env`, and are not written to the output.
+- Each run writes `report.md`, `result.json` (answers, thinking, time and token usage per question) and `haystack.log` to `reports/<time>_<model>/`. Progress goes to stderr, one line per question.
+
 ## Tech Stack
 
 - Angular 18+ (Standalone Components, Signals, Zoneless)

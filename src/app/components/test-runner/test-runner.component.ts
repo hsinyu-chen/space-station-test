@@ -3,7 +3,8 @@ import { CommonModule } from '@angular/common';
 import { LLMConfig } from '@hcs/llm-core';
 import { LLM_STORAGE_TOKEN } from '@hcs/llm-angular-common';
 import { NiahService } from '../../services/niah.service';
-import { Language } from '../../services/i18n.service';
+import { TestType } from '../../core/niah';
+import { Language } from '../../core/texts';
 import { ModalService } from '../../services/modal.service';
 import { SettingsService } from '../../services/settings.service';
 
@@ -94,13 +95,11 @@ export class TestRunnerComponent implements OnInit, OnDestroy {
   }
 
   async copyReport() {
-    const options = {
-      haystack: this.copyHaystack(),
-      standard: this.copyStandard(),
-      leak: this.copyLeak(),
-      needle: this.copyNeedle()
-    };
-    const md = this.niah.generateReportMarkdown(options);
+    const listed: Record<TestType, boolean> = { standard: this.copyStandard(), leak: this.copyLeak(), needle: this.copyNeedle() };
+    const md = this.niah.generateReportMarkdown({
+      types: (Object.keys(listed) as TestType[]).filter(type => listed[type]),
+      haystack: this.copyHaystack() ? this.niah.lastHaystack() : undefined
+    });
     await navigator.clipboard.writeText(md);
     this.modalService.show('Report copied to clipboard based on selected criteria.', 'Success');
   }
